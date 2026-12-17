@@ -1,4 +1,4 @@
-# Ferriscribe
+# Ferriscribe 🦀 
 
 Ferris (the Rust crab) + scribe. A local audio transcription CLI with a progress bar, powered by
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) through
