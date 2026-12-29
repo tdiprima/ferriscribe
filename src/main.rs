@@ -2,9 +2,11 @@ use std::{
     env,
     error::Error,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{exit, Command, Stdio},
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use indicatif::{ProgressBar, ProgressStyle};
@@ -35,14 +37,54 @@ fn run(audio_path: &Path) -> Result<()> {
     if !audio_path.is_file() {
         return Err(format!("Bruh... can't find: {}", audio_path.display()).into());
     }
+    let out_path = audio_path.with_extension("txt");
+    if same_file(audio_path, &out_path)? {
+        return Err(format!(
+            "transcript would overwrite the audio file: {}",
+            out_path.display()
+        )
+        .into());
+    }
     let samples = decode_audio(audio_path)?;
     let model = model_path(&env::var("WHISPER_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()))?;
     let text = transcribe(&model, &samples)?;
 
-    let out_path = audio_path.with_extension("txt");
-    fs::write(&out_path, text)?;
+    write_atomic(&out_path, &text)?;
     println!("✨ Transcript saved to: {}", out_path.display());
     Ok(())
+}
+
+/// True if `out` exists and resolves, through any symlinks, to the same file as `audio`.
+fn same_file(audio: &Path, out: &Path) -> Result<bool> {
+    let audio = audio.canonicalize()?;
+    Ok(out.canonicalize().is_ok_and(|out| out == audio))
+}
+
+/// Replaces `path` only once the new content is fully on disk. A symlink at `path` is
+/// replaced, not followed.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let old_permissions = fs::metadata(path).ok().map(|m| m.permissions());
+    if old_permissions.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(format!("transcript is read-only: {}", path.display()).into());
+    }
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let tmp = path.with_file_name(format!(".ferriscribe-{}-{nanos}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let written = (|| {
+        // Keep a private transcript private
+        if let Some(permissions) = old_permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file); // Windows cannot rename an open file
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 /// Decodes any format ffmpeg knows to the 16 kHz mono f32 samples Whisper needs.
@@ -162,5 +204,43 @@ mod tests {
         bytes.extend((-1.0f32).to_le_bytes());
         bytes.push(0);
         assert_eq!(samples_from_bytes(&bytes), [0.5, -1.0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_never_destroys_audio() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = env::temp_dir().join(format!("ferriscribe-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (wav, txt) = (dir.join("a.wav"), dir.join("a.txt"));
+        fs::write(&wav, "audio").unwrap();
+
+        assert!(!same_file(&wav, &txt).unwrap());
+        assert!(same_file(&wav, &wav).unwrap());
+        symlink(&wav, &txt).unwrap();
+        assert!(same_file(&wav, &txt).unwrap());
+        assert!(run(&wav).is_err());
+
+        // Even without the check, a link is replaced and its target survives
+        write_atomic(&txt, "one").unwrap();
+        assert_eq!(fs::read_to_string(&wav).unwrap(), "audio");
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "one");
+
+        fs::set_permissions(&txt, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&txt, "two").unwrap();
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "two");
+        assert_eq!(
+            fs::metadata(&txt).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // A failed replace leaves no temporary file behind
+        let blocked = dir.join("dir.txt");
+        fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic(&blocked, "x").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
