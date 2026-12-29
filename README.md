@@ -2,7 +2,7 @@
 
 Ferris (the Rust crab) + scribe. A local audio transcription CLI with a progress bar, powered by
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) through
-[whisper-rs](https://crates.io/crates/whisper-rs). Rust sibling of [SoundScribe](https://github.com/tdiprima/soundscribe).
+[whisper-rs](https://crates.io/crates/whisper-rs). Rust sibling of [soundscribe](https://github.com/tdiprima/soundscribe).
 
 Your audio never leaves your machine. Only the model is downloaded, once.
 
