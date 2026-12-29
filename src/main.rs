@@ -137,19 +137,43 @@ fn model_path(name: &str) -> Result<PathBuf> {
     }
 
     fs::create_dir_all(&dir)?;
-    eprintln!("Downloading model {name} (first run only)...");
-    // Download to a temporary name so an interrupted download is never used as a model
-    let part = dir.join(format!("{file}.part"));
-    let status = Command::new("curl")
-        .args(["-fL", "--proto", "=https", "--progress-bar", "-o"])
-        .arg(&part)
-        .arg(format!("{MODEL_URL}/{file}"))
-        .status()?;
-    if !status.success() {
-        return Err(format!("could not download model {name}").into());
-    }
-    fs::rename(&part, &path)?;
+    download_once(&path, |part| {
+        eprintln!("Downloading model {name} (first run only)...");
+        let status = Command::new("curl")
+            .args(["-fL", "--proto", "=https", "--progress-bar", "-o"])
+            .arg(part)
+            .arg(format!("{MODEL_URL}/{file}"))
+            .status()?;
+        if !status.success() {
+            return Err(format!("could not download model {name}").into());
+        }
+        Ok(())
+    })?;
     Ok(path)
+}
+
+/// Runs `download` unless another process has already produced `path`. It writes to a
+/// temporary name, so an interrupted download is never used as a model.
+fn download_once(path: &Path, download: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    // Released on drop or process exit. Never deleted: a waiter could hold the old file
+    // while a newcomer locks a new one.
+    let lock = fs::File::create(path.with_added_extension("lock"))?;
+    if lock.try_lock().is_err() {
+        eprintln!("Waiting for another download of this model...");
+        lock.lock()?;
+    }
+    if path.is_file() {
+        return Ok(());
+    }
+
+    let part = path.with_added_extension("part");
+    // Unlink any leftover: a curl orphaned by a killed run may still be writing to it
+    let _ = fs::remove_file(&part);
+    let result = download(&part).and_then(|()| Ok(fs::rename(&part, path)?));
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    result
 }
 
 fn transcribe(model: &Path, samples: &[f32]) -> Result<String> {
@@ -204,6 +228,43 @@ mod tests {
         bytes.extend((-1.0f32).to_le_bytes());
         bytes.push(0);
         assert_eq!(samples_from_bytes(&bytes), [0.5, -1.0]);
+    }
+
+    #[test]
+    fn concurrent_downloads_run_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = env::temp_dir().join(format!("ferriscribe-dl-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("m.bin");
+        let part = dir.join("m.bin.part");
+
+        let failed = download_once(&path, |part| {
+            fs::write(part, "partial")?;
+            Err("network".into())
+        });
+        assert!(failed.is_err());
+        assert!(!part.exists() && !path.exists());
+
+        let downloads = AtomicUsize::new(0);
+        thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    download_once(&path, |part| {
+                        downloads.fetch_add(1, Ordering::SeqCst);
+                        fs::write(part, "model")?;
+                        thread::sleep(std::time::Duration::from_millis(100));
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "model");
+        assert!(!part.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
