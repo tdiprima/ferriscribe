@@ -2,7 +2,7 @@ use std::{
     env,
     error::Error,
     fs,
-    io::Write,
+    io::{BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process::{exit, Command, Stdio},
     thread,
@@ -16,6 +16,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 const DEFAULT_MODEL: &str = "medium-q8_0";
+const SAMPLE_RATE: usize = 16_000;
+/// Keeps memory use sane, and the sample count far below the i32 limit in whisper.cpp.
+const MAX_HOURS: usize = 12;
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -89,30 +92,48 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 
 /// Decodes any format ffmpeg knows to the 16 kHz mono f32 samples Whisper needs.
 fn decode_audio(path: &Path) -> Result<Vec<f32>> {
-    let out = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         // -xerror: without it, ffmpeg skips damaged audio and still reports success
         .args(["-v", "error", "-nostdin", "-xerror", "-i"])
         // Absolute path: ffmpeg cannot misread it as an option or a protocol
         .arg(path.canonicalize()?)
         .args(["-vn", "-f", "f32le", "-ac", "1", "-ar", "16000", "-"])
-        .stderr(Stdio::inherit())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run ffmpeg (is it installed?): {e}"))?;
-    if !out.status.success() {
+    let stdout = child.stdout.take().ok_or("no ffmpeg output")?;
+    let samples = read_samples(BufReader::new(stdout), MAX_HOURS * 3600 * SAMPLE_RATE);
+    if samples.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let samples = samples?;
+    if !status.success() {
         return Err("ffmpeg could not decode the audio".into());
     }
-    let samples = samples_from_bytes(&out.stdout);
     if samples.is_empty() {
         return Err("no audio found in the file".into());
     }
     Ok(samples)
 }
 
-fn samples_from_bytes(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect()
+/// Reads little-endian f32 samples until the end, or fails if there are more than `max`.
+fn read_samples(mut input: impl Read, max: usize) -> Result<Vec<f32>> {
+    let mut samples = Vec::new();
+    let mut bytes = [0; 4];
+    loop {
+        match input.read_exact(&mut bytes) {
+            Ok(()) if samples.len() == max => {
+                return Err(
+                    format!("audio is longer than {MAX_HOURS} hours; split it first").into(),
+                )
+            }
+            Ok(()) => samples.push(f32::from_le_bytes(bytes)),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(samples),
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// The name goes into a URL and a file path, so allow only plain model names.
@@ -228,7 +249,8 @@ mod tests {
         let mut bytes = 0.5f32.to_le_bytes().to_vec();
         bytes.extend((-1.0f32).to_le_bytes());
         bytes.push(0);
-        assert_eq!(samples_from_bytes(&bytes), [0.5, -1.0]);
+        assert_eq!(read_samples(&bytes[..], 2).unwrap(), [0.5, -1.0]);
+        assert!(read_samples(&bytes[..], 1).is_err());
     }
 
     /// Needs ffmpeg, like the program itself.
