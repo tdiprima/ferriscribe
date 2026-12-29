@@ -90,7 +90,8 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 /// Decodes any format ffmpeg knows to the 16 kHz mono f32 samples Whisper needs.
 fn decode_audio(path: &Path) -> Result<Vec<f32>> {
     let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
+        // -xerror: without it, ffmpeg skips damaged audio and still reports success
+        .args(["-v", "error", "-nostdin", "-xerror", "-i"])
         // Absolute path: ffmpeg cannot misread it as an option or a protocol
         .arg(path.canonicalize()?)
         .args(["-vn", "-f", "f32le", "-ac", "1", "-ar", "16000", "-"])
@@ -228,6 +229,25 @@ mod tests {
         bytes.extend((-1.0f32).to_le_bytes());
         bytes.push(0);
         assert_eq!(samples_from_bytes(&bytes), [0.5, -1.0]);
+    }
+
+    /// Needs ffmpeg, like the program itself.
+    #[test]
+    fn damaged_audio_is_an_error() {
+        // One second of 16 kHz mono 16-bit silence
+        let mut wav = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(b"\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\x7d\0\0");
+        wav.resize(44 + 32000, 0);
+
+        let path = env::temp_dir().join(format!("ferriscribe-{}.wav", std::process::id()));
+        fs::write(&path, &wav).unwrap();
+        let whole = decode_audio(&path);
+        fs::write(&path, &wav[..20001]).unwrap();
+        let truncated = decode_audio(&path);
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(whole.unwrap().len(), 16000);
+        assert!(truncated.is_err());
     }
 
     #[test]
